@@ -1149,6 +1149,367 @@ void calculateElectricField(fsgrids::perbspan perb,
    }
 }
 
+void filterHallTerm(fsgrids::ehallspan e,
+                    fsgrids::consttechnicalspan technical,
+                    FieldSolverGrid &fsgrid) {
+   int myRank;
+   MPI_Comm_rank(MPI_COMM_WORLD, &myRank);
+
+   const std::array<fsgrid::FsSize_t, 3> &globalSize = fsgrid.getGlobalSize();
+
+   Array3D EX_global(globalSize[0], globalSize[1], globalSize[2]);
+   Array3D EX_filtered(globalSize[0], globalSize[1], globalSize[2]);
+
+   fsgrid.parallel_for(
+      [](int timerId) -> phiprof::Timer { return phiprof::Timer{timerId}; },
+      phiprof::initializeTimer("Collect EX"),
+      technical,
+
+      [&EX_global, e]
+      (const fsgrid::Coordinates &coordinates,
+      const fsgrid::FsStencil& stencil,
+      cuint sysBoundaryFlag,
+      cuint sysBoundaryLayer
+      ) {
+         const std::array<fsgrid::FsSize_t, 3> globalIndices = coordinates.localToGlobal(stencil.i, stencil.j, stencil.k);
+         EX_global(globalIndices[0], globalIndices[1], globalIndices[2]) = e[stencil.ooo()][fsgrids::efield::EX];
+      });
+
+   if (myRank == MASTER_RANK) {
+      MPI_Reduce(MPI_IN_PLACE, &EX_global.data[0], globalSize[0]*globalSize[1]*globalSize[2], MPI_DOUBLE, MPI_SUM, MASTER_RANK, MPI_COMM_WORLD);
+   }
+   else {
+      MPI_Reduce(&EX_global.data[0], nullptr, globalSize[0]*globalSize[1]*globalSize[2], MPI_DOUBLE, MPI_SUM, MASTER_RANK, MPI_COMM_WORLD);
+   }
+
+   if (myRank == MASTER_RANK){
+
+      ComplexArray3D complex_buffer_X(globalSize[0],globalSize[1],globalSize[2]);
+
+      auto base_addr  = &complex_buffer_X.data[0];
+      fftw_plan fwd_plan = fftw_plan_dft_3d(globalSize[0],globalSize[1],globalSize[2], base_addr, base_addr, FFTW_FORWARD, FFTW_ESTIMATE);
+      fftw_plan rwd_plan = fftw_plan_dft_3d(globalSize[0],globalSize[1],globalSize[2], base_addr, base_addr, FFTW_BACKWARD, FFTW_ESTIMATE);
+
+      for (unsigned int i = 0; i < globalSize[0]; ++i) {
+         for (unsigned int j = 0; j < globalSize[1]; ++j) {
+            for (unsigned int k = 0; k < globalSize[2]; ++k) {
+               complex_buffer_X(i,j,k)[0] = EX_global(i,j,k);
+               complex_buffer_X(i,j,k)[1] = 0.0;
+            }
+         }
+      }
+
+      // Execute the FTT
+      fftw_execute(fwd_plan);
+
+   // Perform point by point operation in k-space
+      const auto dxyz = fsgrid.getGridSpacing();
+      for (unsigned int i = 0; i < globalSize[0]; ++i) {
+         double kx = i / double(globalSize[0]);
+               kx = kx <= 0.5 ? kx : kx-1.;
+               kx *= 2. * M_PI / dxyz[0];
+         for (unsigned int j = 0; j < globalSize[1]; ++j) {
+            double ky = j / double(globalSize[1]);
+                  ky = ky <= 0.5 ? ky : ky-1.;
+                  ky *= 2. * M_PI / dxyz[1];
+            for (unsigned int k = 0; k < globalSize[2]; ++k) {
+               double kz = k / double(globalSize[2]);
+                     kz = kz <= 0.5 ? kz : kz-1.;
+                     kz *= 2. * M_PI / dxyz[2];
+
+               double ksquared = kx*kx + ky*ky + kz*kz;
+
+               if(ksquared < std::pow(10,-8)) {
+                  complex_buffer_X(i,j,k)[0] = complex_buffer_X(i,j,k)[0];
+                  complex_buffer_X(i,j,k)[1] = complex_buffer_X(i,j,k)[1];
+               } else {
+                  complex_buffer_X(i,j,k)[0] = 0.;
+                  complex_buffer_X(i,j,k)[1] = 0.;
+               }
+            }
+         }
+      }
+
+      fftw_execute(rwd_plan);
+
+      double max_real_mag = 0.;
+      double max_imag_mag = 0.;
+      for (unsigned int i = 0; i < globalSize[0]; ++i) {
+         for (unsigned int j = 0; j < globalSize[1]; ++j) {
+            for (unsigned int k = 0; k < globalSize[2]; ++k) {
+               max_real_mag = std::max(max_real_mag, std::abs(complex_buffer_X(i,j,k)[0]));
+               max_imag_mag = std::max(max_imag_mag, std::abs(complex_buffer_X(i,j,k)[1]));
+               EX_filtered(i,j,k) = complex_buffer_X(i,j,k)[0] / double(globalSize[0]*globalSize[1]*globalSize[2]); // Division comes from unnormalized nature of the FFTW transformations
+            }
+         }
+      }
+
+      if (max_imag_mag > 1e-10 * max_real_mag){
+         fprintf(stderr, "reverse FFT ended up with a phi of real magnitude %e and an imaginary amplitude %e\n", max_real_mag, max_imag_mag);
+      }
+
+      fftw_destroy_plan(fwd_plan);
+      fftw_destroy_plan(rwd_plan);
+   }
+
+   // Use MPI_Broadcast from MASTER_RANK to update everyone on the value of EX
+   MPI_Bcast(&EX_filtered.data[0], globalSize[0]*globalSize[1]*globalSize[2], MPI_DOUBLE, MASTER_RANK, MPI_COMM_WORLD);
+
+   // Distribute local values of EX
+   fsgrid.serial_for(
+      [](int timerId) -> phiprof::Timer { return phiprof::Timer{timerId}; },
+      phiprof::initializeTimer("set local values of EX"),
+      technical,
+
+      [&e,&EX_filtered,myRank]
+      (const fsgrid::Coordinates &coordinates,
+      const fsgrid::FsStencil& stencil,
+      cuint sysBoundaryFlag,
+      cuint sysBoundaryLayer
+      ) {
+         const std::array<fsgrid::FsSize_t, 3> globalIndices = coordinates.localToGlobal(stencil.i, stencil.j, stencil.k);
+         const Real val = EX_filtered(globalIndices[0], globalIndices[1], globalIndices[2]);
+
+         e[stencil.ooo()][fsgrids::efield::EX] = val;
+      });
+
+   Array3D EY_global(globalSize[0], globalSize[1], globalSize[2]);
+   Array3D EY_filtered(globalSize[0], globalSize[1], globalSize[2]);
+
+   fsgrid.parallel_for(
+      [](int timerId) -> phiprof::Timer { return phiprof::Timer{timerId}; },
+      phiprof::initializeTimer("Collect EY"),
+      technical,
+
+      [&EY_global, e]
+      (const fsgrid::Coordinates &coordinates,
+      const fsgrid::FsStencil& stencil,
+      cuint sysBoundaryFlag,
+      cuint sysBoundaryLayer
+      ) {
+         const std::array<fsgrid::FsSize_t, 3> globalIndices = coordinates.localToGlobal(stencil.i, stencil.j, stencil.k);
+         EY_global(globalIndices[0], globalIndices[1], globalIndices[2]) = e[stencil.ooo()][fsgrids::efield::EY];
+      });
+
+   if (myRank == MASTER_RANK) {
+      MPI_Reduce(MPI_IN_PLACE, &EY_global.data[0], globalSize[0]*globalSize[1]*globalSize[2], MPI_DOUBLE, MPI_SUM, MASTER_RANK, MPI_COMM_WORLD);
+   }
+   else {
+      MPI_Reduce(&EY_global.data[0], nullptr, globalSize[0]*globalSize[1]*globalSize[2], MPI_DOUBLE, MPI_SUM, MASTER_RANK, MPI_COMM_WORLD);
+   }
+
+   if (myRank == MASTER_RANK){
+
+      ComplexArray3D complex_buffer_Y(globalSize[0],globalSize[1],globalSize[2]);
+
+      auto base_addr  = &complex_buffer_Y.data[0];
+      fftw_plan fwd_plan = fftw_plan_dft_3d(globalSize[0],globalSize[1],globalSize[2], base_addr, base_addr, FFTW_FORWARD, FFTW_ESTIMATE);
+      fftw_plan rwd_plan = fftw_plan_dft_3d(globalSize[0],globalSize[1],globalSize[2], base_addr, base_addr, FFTW_BACKWARD, FFTW_ESTIMATE);
+
+      for (unsigned int i = 0; i < globalSize[0]; ++i) {
+         for (unsigned int j = 0; j < globalSize[1]; ++j) {
+            for (unsigned int k = 0; k < globalSize[2]; ++k) {
+               complex_buffer_Y(i,j,k)[0] = EY_global(i,j,k);
+               complex_buffer_Y(i,j,k)[1] = 0.0;
+            }
+         }
+      }
+
+      // Execute the FTT
+      fftw_execute(fwd_plan);
+
+      // Perform point by point operation in k-space
+      const auto dxyz = fsgrid.getGridSpacing();
+      for (unsigned int i = 0; i < globalSize[0]; ++i) {
+         double kx = i / double(globalSize[0]);
+               kx = kx <= 0.5 ? kx : kx-1.;
+               kx *= 2. * M_PI / dxyz[0];
+         for (unsigned int j = 0; j < globalSize[1]; ++j) {
+            double ky = j / double(globalSize[1]);
+                  ky = ky <= 0.5 ? ky : ky-1.;
+                  ky *= 2. * M_PI / dxyz[1];
+            for (unsigned int k = 0; k < globalSize[2]; ++k) {
+               double kz = k / double(globalSize[2]);
+                     kz = kz <= 0.5 ? kz : kz-1.;
+                     kz *= 2. * M_PI / dxyz[2];
+
+               double ksquared = kx*kx + ky*ky + kz*kz;
+
+               if(ksquared < std::pow(10,-8)) {
+                  complex_buffer_Y(i,j,k)[0] = complex_buffer_Y(i,j,k)[0];
+                  complex_buffer_Y(i,j,k)[1] = complex_buffer_Y(i,j,k)[1];
+               } else {
+                  complex_buffer_Y(i,j,k)[0] = 0.;
+                  complex_buffer_Y(i,j,k)[1] = 0.;
+               }
+            }
+         }
+      }
+
+   // Perform inverse FFT on rho_complex
+      fftw_execute(rwd_plan);
+
+   // Copy out the real part of complex_buffer, which holds phi at that point
+      double max_real_mag = 0.;
+      double max_imag_mag = 0.;
+      for (unsigned int i = 0; i < globalSize[0]; ++i) {
+         for (unsigned int j = 0; j < globalSize[1]; ++j) {
+            for (unsigned int k = 0; k < globalSize[2]; ++k) {
+               max_real_mag = std::max(max_real_mag, std::abs(complex_buffer_Y(i,j,k)[0]));
+               max_imag_mag = std::max(max_imag_mag, std::abs(complex_buffer_Y(i,j,k)[1]));
+               EY_filtered(i,j,k) = complex_buffer_Y(i,j,k)[0] / double(globalSize[0]*globalSize[1]*globalSize[2]); // Division comes from unnormalized nature of the FFTW transformations
+            }
+         }
+      }
+
+      if (max_imag_mag > 1e-10 * max_real_mag){
+         fprintf(stderr, "reverse FFT ended up with a phi of real magnitude %e and an imaginary amplitude %e\n", max_real_mag, max_imag_mag);
+      }
+
+      fftw_destroy_plan(fwd_plan);
+      fftw_destroy_plan(rwd_plan);
+   }
+
+   MPI_Bcast(&EHallY_filtered.data[0], globalSize[0]*globalSize[1]*globalSize[2], MPI_DOUBLE, MASTER_RANK, MPI_COMM_WORLD);
+
+   fsgrid.serial_for(
+      [](int timerId) -> phiprof::Timer { return phiprof::Timer{timerId}; },
+      phiprof::initializeTimer("distribute new filtered EY"),
+      technical,
+
+      [&e,&EY_filtered,myRank]
+      (const fsgrid::Coordinates &coordinates,
+      const fsgrid::FsStencil& stencil,
+      cuint sysBoundaryFlag,
+      cuint sysBoundaryLayer
+      ) {
+         const std::array<fsgrid::FsSize_t, 3> globalIndices = coordinates.localToGlobal(stencil.i, stencil.j, stencil.k);
+         const Real val = EY_filtered(globalIndices[0], globalIndices[1], globalIndices[2]);
+         
+         e[stencil.ooo()][fsgrids::efield::EY] = val;
+      });
+
+   Array3D EZ_global(globalSize[0], globalSize[1], globalSize[2]);
+   Array3D EZ_filtered(globalSize[0], globalSize[1], globalSize[2]);
+
+   fsgrid.parallel_for(
+      [](int timerId) -> phiprof::Timer { return phiprof::Timer{timerId}; },
+      phiprof::initializeTimer("Collect EZ"),
+      technical,
+
+      [&EZ_global, e]
+      (const fsgrid::Coordinates &coordinates,
+      const fsgrid::FsStencil& stencil,
+      cuint sysBoundaryFlag,
+      cuint sysBoundaryLayer
+      ) {
+         const std::array<fsgrid::FsSize_t, 3> globalIndices = coordinates.localToGlobal(stencil.i, stencil.j, stencil.k);
+         EZ_global(globalIndices[0], globalIndices[1], globalIndices[2]) = e[stencil.ooo()][fsgrids::efield::EZ];
+      });
+
+   if (myRank == MASTER_RANK) {
+      MPI_Reduce(MPI_IN_PLACE, &EZ_global.data[0], globalSize[0]*globalSize[1]*globalSize[2], MPI_DOUBLE, MPI_SUM, MASTER_RANK, MPI_COMM_WORLD);
+   }
+   else {
+      MPI_Reduce(&EZ_global.data[0], nullptr, globalSize[0]*globalSize[1]*globalSize[2], MPI_DOUBLE, MPI_SUM, MASTER_RANK, MPI_COMM_WORLD);
+   }
+
+   if (myRank == MASTER_RANK){
+
+      ComplexArray3D complex_buffer_Z(globalSize[0],globalSize[1],globalSize[2]);
+
+      auto base_addr  = &complex_buffer_Z.data[0];
+      fftw_plan fwd_plan = fftw_plan_dft_3d(globalSize[0],globalSize[1],globalSize[2], base_addr, base_addr, FFTW_FORWARD, FFTW_ESTIMATE);
+      fftw_plan rwd_plan = fftw_plan_dft_3d(globalSize[0],globalSize[1],globalSize[2], base_addr, base_addr, FFTW_BACKWARD, FFTW_ESTIMATE);
+
+      for (unsigned int i = 0; i < globalSize[0]; ++i) {
+         for (unsigned int j = 0; j < globalSize[1]; ++j) {
+            for (unsigned int k = 0; k < globalSize[2]; ++k) {
+               complex_buffer_Z(i,j,k)[0] = EZ_global(i,j,k);
+               complex_buffer_Z(i,j,k)[1] = 0.0;
+            }
+         }
+      }
+
+      // Execute the FTT
+      fftw_execute(fwd_plan);
+
+   // Perform point by point operation in k-space
+      const auto dxyz = fsgrid.getGridSpacing();
+      for (unsigned int i = 0; i < globalSize[0]; ++i) {
+         double kx = i / double(globalSize[0]);
+               kx = kx <= 0.5 ? kx : kx-1.;
+               kx *= 2. * M_PI / dxyz[0];
+         for (unsigned int j = 0; j < globalSize[1]; ++j) {
+            double ky = j / double(globalSize[1]);
+                  ky = ky <= 0.5 ? ky : ky-1.;
+                  ky *= 2. * M_PI / dxyz[1];
+            for (unsigned int k = 0; k < globalSize[2]; ++k) {
+               double kz = k / double(globalSize[2]);
+                     kz = kz <= 0.5 ? kz : kz-1.;
+                     kz *= 2. * M_PI / dxyz[2];
+
+               double ksquared = kx*kx + ky*ky + kz*kz;
+
+               if(ksquared < std::pow(10,-8)) {
+                  complex_buffer_Z(i,j,k)[0] = complex_buffer_Z(i,j,k)[0];
+                  complex_buffer_Z(i,j,k)[1] = complex_buffer_Z(i,j,k)[1];
+               } else {
+                  complex_buffer_Z(i,j,k)[0] = 0.;
+                  complex_buffer_Z(i,j,k)[1] = 0.;
+               }
+            }
+         }
+      }
+
+   // Perform inverse FFT on rho_complex
+      fftw_execute(rwd_plan);
+
+      // Copy out the real part of complex_buffer, which holds phi at that point
+      double max_real_mag = 0.;
+      double max_imag_mag = 0.;
+      for (unsigned int i = 0; i < globalSize[0]; ++i) {
+         for (unsigned int j = 0; j < globalSize[1]; ++j) {
+            for (unsigned int k = 0; k < globalSize[2]; ++k) {
+               max_real_mag = std::max(max_real_mag, std::abs(complex_buffer_Z(i,j,k)[0]));
+               max_imag_mag = std::max(max_imag_mag, std::abs(complex_buffer_Z(i,j,k)[1]));
+               EZ_filtered(i,j,k) = complex_buffer_Z(i,j,k)[0] / double(globalSize[0]*globalSize[1]*globalSize[2]); // Division comes from unnormalized nature of the FFTW transformations
+            }
+         }
+      }
+
+      if (max_imag_mag > 1e-10 * max_real_mag){
+         fprintf(stderr, "reverse FFT ended up with a phi of real magnitude %e and an imaginary amplitude %e\n", max_real_mag, max_imag_mag);
+      }
+
+      fftw_destroy_plan(fwd_plan);
+      fftw_destroy_plan(rwd_plan);
+   }
+
+   // Use MPI_Broadcast from MASTER_RANK to update everyone on the value of EZ
+   MPI_Bcast(&EZ_filtered.data[0], globalSize[0]*globalSize[1]*globalSize[2], MPI_DOUBLE, MASTER_RANK, MPI_COMM_WORLD);
+
+   // Distribute local values of Phi
+   fsgrid.serial_for(
+      [](int timerId) -> phiprof::Timer { return phiprof::Timer{timerId}; },
+      phiprof::initializeTimer("distribute filtered EZ"),
+      technical,
+
+      [&e,&EZ_filtered,myRank]
+      (const fsgrid::Coordinates &coordinates,
+      const fsgrid::FsStencil& stencil,
+      cuint sysBoundaryFlag,
+      cuint sysBoundaryLayer
+      ) {
+         const std::array<fsgrid::FsSize_t, 3> globalIndices = coordinates.localToGlobal(stencil.i, stencil.j, stencil.k);
+         const Real val = EZ_filtered(globalIndices[0], globalIndices[1], globalIndices[2]);
+         
+         e[stencil.ooo()][fsgrids::efield::EZ] = val;
+      });
+
+      //fsgrid.updateGhostCells(ehalls);
+}
+
 /*! \brief High-level electric field computation function.
  *
  * Transfers the derivatives, calculates the edge electric fields and transfers the new electric fields.
@@ -1228,6 +1589,12 @@ void calculateUpwindedElectricFieldSimple(fsgrids::perbspan perb,
                        [=, &sysBoundaries](const fsgrid::Coordinates &coordinates, const fsgrid::FsStencil& stencil, cuint sysBoundaryFlag, cuint sysBoundaryLayer) {
                           calculateElectricField(perb, dperb, e, ehall, egradpe, moments, dmoments, bgb, technical, stencil,
                                                  coordinates.physicalGridSpacing, sysBoundaries, RKCase);
+                       });
+
+   fsgrid.parallel_for([](int timerId) -> phiprof::Timer { return phiprof::Timer{timerId}; },
+                       phiprof::initializeTimer("EHall compute cells"), technical,
+                       [=, &sysBoundaries](const fsgrid::Coordinates &coordinates, const fsgrid::FsStencil& stencil, cuint sysBoundaryFlag, cuint sysBoundaryLayer) {
+                          calculateHallTerm(perb, e, moments, dperb, bgb, technical, stencil, sysBoundaries, coordinates.physicalGridSpacing);
                        });
 
    mpiTimer.start();
