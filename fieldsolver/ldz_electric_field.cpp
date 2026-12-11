@@ -1152,7 +1152,7 @@ void calculateElectricField(fsgrids::perbspan perb,
    }
 }
 
-void filterHallTerm(fsgrids::ehallspan e,
+void filterHallTerm(fsgrids::efieldspan e,
                     fsgrids::consttechnicalspan technical,
                     FieldSolverGrid &fsgrid) {
    int myRank;
@@ -1373,7 +1373,7 @@ void filterHallTerm(fsgrids::ehallspan e,
       fftw_destroy_plan(rwd_plan);
    }
 
-   MPI_Bcast(&EHallY_filtered.data[0], globalSize[0]*globalSize[1]*globalSize[2], MPI_DOUBLE, MASTER_RANK, MPI_COMM_WORLD);
+   MPI_Bcast(&EY_filtered.data[0], globalSize[0]*globalSize[1]*globalSize[2], MPI_DOUBLE, MASTER_RANK, MPI_COMM_WORLD);
 
    fsgrid.serial_for(
       [](int timerId) -> phiprof::Timer { return phiprof::Timer{timerId}; },
