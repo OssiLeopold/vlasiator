@@ -1594,7 +1594,7 @@ void calculateUpwindedElectricFieldSimple(fsgrids::perbspan perb,
                                                  coordinates.physicalGridSpacing, sysBoundaries, RKCase);
                        });
 
-   filterHallTerm(ehall, technical, fsgrid);
+   filterHallTerm(e, technical, fsgrid);
 
    mpiTimer.start();
    // Exchange electric field with neighbouring processes
