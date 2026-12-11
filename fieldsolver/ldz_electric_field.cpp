@@ -1594,11 +1594,7 @@ void calculateUpwindedElectricFieldSimple(fsgrids::perbspan perb,
                                                  coordinates.physicalGridSpacing, sysBoundaries, RKCase);
                        });
 
-   fsgrid.parallel_for([](int timerId) -> phiprof::Timer { return phiprof::Timer{timerId}; },
-                       phiprof::initializeTimer("EHall compute cells"), technical,
-                       [=, &sysBoundaries](const fsgrid::Coordinates &coordinates, const fsgrid::FsStencil& stencil, cuint sysBoundaryFlag, cuint sysBoundaryLayer) {
-                          calculateHallTerm(perb, e, moments, dperb, bgb, technical, stencil, sysBoundaries, coordinates.physicalGridSpacing);
-                       });
+   filterHallTerm(ehall, technical, fsgrid);
 
    mpiTimer.start();
    // Exchange electric field with neighbouring processes
